@@ -1,0 +1,257 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.4" snapToGrid="true">
+<code><![CDATA[breed [households household]
+directed-link-breed [trades trade]
+
+globals [
+  simulated-hour simulated-day sun-factor
+  hourly-generation hourly-demand hourly-peer hourly-grid hourly-unused
+  hourly-charge hourly-discharge hourly-direct market-price
+  total-generated total-demand total-peer total-grid total-unused total-grid-cost
+  total-charged total-discharged balance-error max-balance-error
+  comparison-ready? without-grid with-grid avoided-grid reduction-percent
+]
+
+households-own [
+  solar-kw base-load evening-weight battery-capacity battery-level
+  sell-floor buy-preference
+  generated demand solar-self charge-now discharge-now
+  surplus deficit bought sold grid-import unused offer-price spending earnings
+]
+
+trades-own [quantity]
+
+to setup
+  clear-all
+  random-seed scenario-seed
+  set-default-shape households "home"
+  setup-neighborhood
+  create-households house-count [
+    let col (who mod 8)
+    let row floor (who / 8)
+    setxy (-17.5 + col * 5) (12.5 - row * 5)
+    set size 3.4
+    set solar-kw 0
+    set base-load (0.45 + random-float 0.85)
+    set evening-weight (0.5 + random-float 1.2)
+    set battery-capacity 0
+    set battery-level 0
+    set sell-floor (2.2 + random-float 2)
+    set buy-preference (0.4 + random-float 0.6)
+    set spending 0
+    set earnings 0
+    set color [96 165 250]
+    set label-color white
+  ]
+  ask n-of (round (house-count * solar-share / 100)) households [
+    set solar-kw (2.2 + random-float 3.3)
+    set shape "solar-home"
+  ]
+  ask n-of (round (house-count * battery-share / 100)) households [
+    set battery-capacity (3 + random-float 5)
+  ]
+  set simulated-hour 6
+  set simulated-day 1
+  set comparison-ready? false
+  reset-ticks
+end
+
+to setup-neighborhood
+  ask patches [
+    set pcolor [26 40 53]
+    if ((pxcor + 20) mod 5 = 0 or (pycor + 15) mod 5 = 0) [
+      set pcolor [53 66 75]
+    ]
+    if (abs pxcor = 20 or abs pycor = 16) [
+      set pcolor [18 29 37]
+    ]
+  ]
+end
+
+to go
+  set simulated-hour ((ticks + 6) mod 24)
+  set simulated-day (1 + floor ((ticks + 6) / 24))
+  set sun-factor solar-availability simulated-hour
+  ask trades [ die ]
+  ask households [ prepare-household ]
+  set hourly-demand sum [demand] of households
+  set hourly-generation sum [generated] of households
+  let offered-energy sum [surplus] of households
+  let requested-energy sum [deficit] of households
+  ; Sellers independently choose an ask price based on the public supply/demand signal.
+  let ratio (requested-energy / max list 0.01 offered-energy)
+  ask households [
+    set offer-price min list 9.5 (max list sell-floor (3 + 4 * (ratio / (1 + ratio)) + sell-floor * 0.2))
+  ]
+  ; Each buyer chooses its own supplier. Nearby, affordable, available offers compete.
+  if trading? [
+    foreach sort households [ h -> ask h [ purchase-local ] ]
+  ]
+  ask households [
+    set grid-import deficit
+    set unused surplus
+    set spending (spending + grid-import * 10)
+  ]
+  set hourly-grid sum [grid-import] of households
+  set hourly-peer sum [bought] of households
+  set hourly-unused sum [unused] of households
+  set hourly-charge sum [charge-now] of households
+  set hourly-discharge sum [discharge-now] of households
+  set hourly-direct sum [solar-self] of households
+  set market-price 0
+  if hourly-peer > 0 [
+    set market-price (sum [quantity * [offer-price] of end1] of trades / hourly-peer)
+  ]
+  set total-generated total-generated + hourly-generation
+  set total-demand total-demand + hourly-demand
+  set total-grid total-grid + hourly-grid
+  set total-peer total-peer + hourly-peer
+  set total-unused total-unused + hourly-unused
+  set total-grid-cost total-grid-cost + 10 * hourly-grid
+  set total-charged total-charged + hourly-charge
+  set total-discharged total-discharged + hourly-discharge
+  ; Every kWh is accounted for. Storage uses ideal 100% efficiency.
+  set balance-error max (list
+    (abs (hourly-demand - hourly-direct - hourly-discharge - hourly-peer - hourly-grid))
+    (abs (hourly-generation - hourly-direct - hourly-charge - hourly-peer - hourly-unused))
+    (abs (sum [sold] of households - hourly-peer))
+    (abs (sum [battery-level] of households - total-charged + total-discharged)))
+  set max-balance-error max list max-balance-error balance-error
+  ask households [ update-appearance ]
+  tick
+end
+
+to-report solar-availability [ h ]
+  let daylight max list 0 (sin ((h - 6) * 15))
+  if h < 6 or h >= 18 [ set daylight 0 ]
+  if weather = "Cloudy" [ report daylight * 0.38 ]
+  if weather = "Mixed" [
+    report daylight * (0.65 + 0.24 * sin (ticks * 41 + 40))
+  ]
+  report daylight
+end
+
+to prepare-household
+  set generated solar-kw * sun-factor
+  ; A distinct baseline and evening preference for every home.
+  let morning max list 0 (1 - abs (simulated-hour - 8) / 4)
+  let evening max list 0 (1 - abs (simulated-hour - 20) / 5)
+  set demand base-load * (0.73 + morning * 0.42 + evening * evening-weight)
+  set solar-self min list generated demand
+  set surplus max list 0 (generated - demand)
+  set deficit max list 0 (demand - generated)
+  set charge-now min list surplus (battery-capacity - battery-level)
+  set battery-level battery-level + charge-now
+  set surplus surplus - charge-now
+  set discharge-now min list deficit battery-level
+  set deficit deficit - discharge-now
+  set battery-level battery-level - discharge-now
+  set bought 0
+  set sold 0
+  set grid-import 0
+  set unused 0
+end
+
+to purchase-local  ; household procedure
+  let buyer self
+  let bid 10 * (0.85 + 0.15 * buy-preference)
+  while [deficit > 0.000001] [
+    let candidates other households with [
+      surplus > 0.000001 and distance buyer <= trade-radius and offer-price <= bid
+    ]
+    if not any? candidates [ stop ]
+    ; Generalized preference: lower price with a tiny distance penalty.
+    let supplier min-one-of candidates [offer-price + 0.04 * distance buyer]
+    let amount min list deficit [surplus] of supplier
+    let agreed-price [offer-price] of supplier
+    set deficit deficit - amount
+    set bought bought + amount
+    set spending spending + amount * agreed-price
+    ask supplier [
+      set surplus surplus - amount
+      set sold sold + amount
+      set earnings earnings + amount * agreed-price
+      create-trade-to buyer [
+        set quantity amount
+        set color [250 204 21]
+        set thickness (0.08 + min list 0.32 (amount / 5))
+        set label-color [253 224 71]
+      ]
+    ]
+  ]
+end
+
+to update-appearance
+  ; Last hour's dominant outcome. Houses retain independent capabilities.
+  set color [96 165 250] ; self-balanced
+  if charge-now > 0.01 or discharge-now > 0.01 [ set color [167 139 250] ]
+  if grid-import > 0.01 [ set color [251 146 60] ]
+  if bought > 0.01 and grid-import <= 0.01 [ set color [56 189 248] ]
+  if sold > 0.01 [ set color [74 222 128] ]
+  if show-house-ids? [
+    set label (word "H" (who + 1) (ifelse-value (battery-capacity > 0) [" +B"] [""]))
+  ]
+  if not show-house-ids? [ set label "" ]
+end
+
+to run-one-day
+  repeat 24 [ go ]
+end
+
+to compare-48-hours
+  ; Same seed, houses, weather, storage and demand for both scenarios.
+  ; Results are not hardcoded. End in ON mode.
+  no-display
+  set trading? false
+  setup
+  repeat 48 [ go ]
+  let reference-grid total-grid
+  set trading? true
+  setup
+  repeat 48 [ go ]
+  set without-grid reference-grid
+  set with-grid total-grid
+  set avoided-grid without-grid - with-grid
+  set reduction-percent 0
+  if without-grid > 0 [ set reduction-percent (100 * avoided-grid / without-grid) ]
+  set comparison-ready? true
+  display
+end
+
+to-report grid-dependency
+  if total-demand = 0 [ report 0 ]
+  report 100 * total-grid / total-demand
+end
+
+to-report battery-energy
+  report sum [battery-level] of households
+end
+]]></code>
+<widgets><note x="8" y="4" width="242" height="30" fontSize="16" markdown="false" backgroundDark="0" backgroundLight="0" textColorDark="-1" textColorLight="-16777216">WATTSHARE | Controls</note><button x="8" y="36" width="79" height="39" display="Setup" kind="Observer" forever="false" disableUntilTicks="false">setup</button><button x="91" y="36" width="79" height="39" display="Run" kind="Observer" forever="true" disableUntilTicks="true">go</button><button x="174" y="36" width="79" height="39" display="1 hour" kind="Observer" forever="false" disableUntilTicks="true">go</button><button x="8" y="79" width="120" height="35" display="Run 24 hours" kind="Observer" forever="false" disableUntilTicks="true">run-one-day</button><button x="132" y="79" width="121" height="35" display="Compare 48h" kind="Observer" forever="false" disableUntilTicks="false">compare-48-hours</button><slider x="8" y="120" width="245" height="46" display="house-count" variable="house-count" min="12" max="48" step="4" default="32" direction="Horizontal"></slider><slider x="8" y="169" width="245" height="46" display="solar-share" variable="solar-share" min="0" max="100" step="5" default="60" direction="Horizontal" units="%"></slider><slider x="8" y="218" width="245" height="46" display="battery-share" variable="battery-share" min="0" max="100" step="5" default="40" direction="Horizontal" units="%"></slider><slider x="8" y="267" width="245" height="46" display="trade-radius" variable="trade-radius" min="5" max="40" step="1" default="24" direction="Horizontal"></slider><chooser x="8" y="317" width="245" height="55" display="weather" variable="weather" current="2"><choice type="string" value="Clear"></choice><choice type="string" value="Cloudy"></choice><choice type="string" value="Mixed"></choice></chooser><switch x="8" y="376" width="245" height="36" display="trading?" variable="trading?" on="true"></switch><switch x="8" y="414" width="245" height="36" display="show-house-ids?" variable="show-house-ids?" on="false"></switch><slider x="8" y="453" width="245" height="46" display="scenario-seed" variable="scenario-seed" min="1" max="100" step="1" default="42" direction="Horizontal"></slider><note x="8" y="503" width="245" height="53" fontSize="11" markdown="false" backgroundDark="0" backgroundLight="0" textColorDark="-1" textColorLight="-16777216">Setup applies home, solar, battery and seed settings. Weather and trading can change live.</note><note x="264" y="4" width="494" height="31" fontSize="16" markdown="false" backgroundDark="0" backgroundLight="0" textColorDark="-1" textColorLight="-16777216">Neighborhood energy market</note><view x="264" y="35" width="494" height="398" wrappingAllowedX="false" wrappingAllowedY="false" minPxcor="-20" maxPxcor="20" minPycor="-16" maxPycor="16" patchSize="12.0" frameRate="10.0" showTickCounter="true" tickCounterLabel="simulated hours" fontSize="10" updateMode="1"></view><note x="264" y="440" width="494" height="55" fontSize="11" markdown="false" backgroundDark="0" backgroundLight="0" textColorDark="-1" textColorLight="-16777216">Green = selling   |   Orange = importing from grid
+Cyan = local buyer   |   Purple = battery   |   Blue = balanced
+Yellow arrows = active peer trades   |   Dark roof = solar</note><monitor x="264" y="500" width="122" height="57" display="Clock" precision="0" fontSize="12">word "D" simulated-day (word " / " simulated-hour ":00")</monitor><monitor x="390" y="500" width="121" height="57" display="Trade price*" precision="2" fontSize="12">market-price</monitor><monitor x="515" y="500" width="121" height="57" display="Grid reliance %" precision="1" fontSize="12">grid-dependency</monitor><monitor x="640" y="500" width="118" height="57" display="Stored kWh" precision="1" fontSize="12">battery-energy</monitor><note x="770" y="4" width="330" height="31" fontSize="16" markdown="false" backgroundDark="0" backgroundLight="0" textColorDark="-1" textColorLight="-16777216">Live market performance</note><plot x="770" y="35" width="330" height="155" display="Hourly energy balance" xAxis="Hour" yAxis="kWh" autoPlotX="true" autoPlotY="true" xMin="0.0" xMax="24.0" yMin="0.0" yMax="10.0" legend="true"><setup></setup><update></update><pen display="Demand" color="-16777216" interval="1.0" mode="0" legend="true"><setup></setup><update>plot hourly-demand</update></pen><pen display="Solar" color="-14575885" interval="1.0" mode="0" legend="true"><setup></setup><update>plot hourly-generation</update></pen><pen display="Grid" color="-2604750" interval="1.0" mode="0" legend="true"><setup></setup><update>plot hourly-grid</update></pen><pen display="Peer" color="-14241901" interval="1.0" mode="0" legend="true"><setup></setup><update>plot hourly-peer</update></pen></plot><plot x="770" y="194" width="330" height="147" display="Energy use over time" xAxis="Hour" yAxis="kWh" autoPlotX="true" autoPlotY="true" xMin="0.0" xMax="24.0" yMin="0.0" yMax="10.0" legend="true"><setup></setup><update></update><pen display="Peer" color="-14241901" interval="1.0" mode="0" legend="true"><setup></setup><update>plot total-peer</update></pen><pen display="Grid" color="-2604750" interval="1.0" mode="0" legend="true"><setup></setup><update>plot total-grid</update></pen><pen display="Unused" color="-7829368" interval="1.0" mode="0" legend="true"><setup></setup><update>plot total-unused</update></pen></plot><monitor x="770" y="346" width="107" height="57" display="Solar kWh" precision="1" fontSize="12">total-generated</monitor><monitor x="881" y="346" width="107" height="57" display="Traded kWh" precision="1" fontSize="12">total-peer</monitor><monitor x="992" y="346" width="108" height="57" display="Grid kWh" precision="1" fontSize="12">total-grid</monitor><monitor x="770" y="407" width="107" height="57" display="Unused kWh" precision="1" fontSize="12">total-unused</monitor><monitor x="881" y="407" width="107" height="57" display="Grid cost*" precision="0" fontSize="12">total-grid-cost</monitor><monitor x="992" y="407" width="108" height="57" display="Balance error" precision="7" fontSize="12">max-balance-error</monitor><note x="770" y="469" width="330" height="25" fontSize="13" markdown="false" backgroundDark="0" backgroundLight="0" textColorDark="-1" textColorLight="-16777216">Matched 48-hour comparison</note><monitor x="770" y="496" width="107" height="57" display="OFF grid kWh" precision="1" fontSize="12">ifelse-value comparison-ready? [without-grid] ["Run compare"]</monitor><monitor x="881" y="496" width="107" height="57" display="ON grid kWh" precision="1" fontSize="12">ifelse-value comparison-ready? [with-grid] ["Run compare"]</monitor><monitor x="992" y="496" width="108" height="57" display="Grid saved %" precision="1" fontSize="12">ifelse-value comparison-ready? [reduction-percent] ["Run compare"]</monitor><note x="264" y="560" width="836" height="24" fontSize="10" markdown="false" backgroundDark="0" backgroundLight="0" textColorDark="-1" textColorLight="-16777216">* Illustrative credits/kWh and grid credits, not actual tariff. Idealized microgrid, one tick = one hour.</note></widgets>
+<info><![CDATA[## WATTSHARE
+An original ABM prototype of peer-to-peer solar energy exchange in a hypothetical neighborhood microgrid. It is not a live electricity network, financial exchange or electrical engineering design.
+
+## DEMO
+1. Press Setup. Roof panels indicate solar capacity; +B labels indicate storage when Show house IDs is enabled.
+2. Press Run / stop or 1 hour. Green houses sell, cyan houses buy locally, orange homes need grid electricity, purple houses use storage and blue homes are balanced. Yellow directed arrows show actual local trades during the latest hour.
+3. Observe energy balance and grid reliance. Change weather or trading live. House count, solar/battery share and seed take effect at Setup.
+4. Press Compare 48h (stop running first). The model resets and evaluates both modes from the identical seeded configuration, ending in trading ON. Results are computed, not pre-filled.
+
+## ABM CONCEPTS
+Each household agent independently owns generation, demand, battery state, asking price, willingness to pay and accounts. Households have heterogeneous attributes. They prioritize self-consumption then batteries. Buyers choose an affordable nearby seller, competing for finite available energy. Sellers dynamically update asks using the aggregate supply-demand signal. Local matching is decentralized: no central dispatcher assigns trades. Collective flow, grid reliance, prices and trading links emerge from these local interactions.
+
+## ASSUMPTIONS / LIMITATIONS
+One tick = one hour, starting 06:00. Solar and demand are synthetic profiles, not measurements. Prices are fictitious credits per kWh; the grid price is fixed at 10 credits/kWh. Each battery starts empty and uses ideal efficiency. Neighborhood access is represented by straight-line radius; actual electrical constraints, losses, voltage, metering, regulations and tariff structures are not modeled. Grid is an unlimited fallback. Local trading redistributes surplus; it does not increase generation. OFF and ON comparison uses equal starting conditions, weather and demand. Results only describe this simulation.
+
+## KEY METRICS
+Hourly and cumulative kWh, grid dependence (% demand met by grid), energy traded, unused surplus, stored energy, illustrative external grid cost, maximum energy conservation error. The 48-hour comparison reports grid imports with and without local trading.
+
+## CREDITS
+Semester project by Osam Sami and Haris Khan. NetLogo 7.0.4.
+]]></info>
+<turtleShapes><shape name="default" rotatable="true" editableColorIndex="0"><polygon color="-1920102913" filled="true" marked="true"><point x="150" y="5"></point><point x="40" y="250"></point><point x="150" y="210"></point><point x="260" y="250"></point></polygon></shape><shape name="home" rotatable="false" editableColorIndex="0"><rectangle startX="50" startY="128" endX="250" endY="280" color="-1920102913" filled="true" marked="true"></rectangle><polygon color="287322367" filled="true" marked="false"><point x="22" y="134"></point><point x="150" y="12"></point><point x="278" y="134"></point></polygon><polygon color="-1920102913" filled="true" marked="true"><point x="52" y="118"></point><point x="150" y="29"></point><point x="248" y="118"></point></polygon><rectangle startX="70" startY="154" endX="116" endY="202" color="-420218113" filled="true" marked="false"></rectangle><rectangle startX="184" startY="154" endX="230" endY="202" color="-420218113" filled="true" marked="false"></rectangle><rectangle startX="130" startY="213" endX="170" endY="280" color="287322367" filled="true" marked="false"></rectangle></shape><shape name="solar-home" rotatable="false" editableColorIndex="0"><rectangle startX="50" startY="128" endX="250" endY="280" color="-1920102913" filled="true" marked="true"></rectangle><polygon color="287322367" filled="true" marked="false"><point x="22" y="134"></point><point x="150" y="12"></point><point x="278" y="134"></point></polygon><polygon color="273249279" filled="true" marked="false"><point x="61" y="113"></point><point x="150" y="35"></point><point x="239" y="113"></point></polygon><line startX="89" startY="89" endX="211" endY="89" color="-1310657537" marked="false"></line><line startX="150" startY="36" endX="150" endY="113" color="-1310657537" marked="false"></line><rectangle startX="70" startY="154" endX="116" endY="202" color="-420218113" filled="true" marked="false"></rectangle><rectangle startX="184" startY="154" endX="230" endY="202" color="-420218113" filled="true" marked="false"></rectangle><rectangle startX="130" startY="213" endX="170" endY="280" color="287322367" filled="true" marked="false"></rectangle></shape></turtleShapes>
+<linkShapes><shape name="default" curviness="0.0"><lines><line x="-0.2" visible="false"><dash value="0.0"></dash><dash value="1.0"></dash></line><line x="0.0" visible="true"><dash value="1.0"></dash><dash value="0.0"></dash></line><line x="0.2" visible="false"><dash value="0.0"></dash><dash value="1.0"></dash></line></lines><indicator><shape name="link direction" rotatable="true" editableColorIndex="0"><line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line><line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line></shape></indicator></shape></linkShapes>
+<experiments><experiment name="matched48" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="48"><setup>setup</setup><go>go</go><metrics><metric>total-demand</metric><metric>total-generated</metric><metric>total-grid</metric><metric>total-peer</metric><metric>total-unused</metric><metric>grid-dependency</metric><metric>battery-energy</metric><metric>max-balance-error</metric><metric>total-grid-cost</metric></metrics><constants><enumeratedValueSet variable="trading?"><value value="false"></value><value value="true"></value></enumeratedValueSet><enumeratedValueSet variable="scenario-seed"><value value="42"></value></enumeratedValueSet></constants></experiment><experiment name="edge48" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="48"><setup>setup</setup><go>go</go><metrics><metric>total-grid</metric><metric>total-peer</metric><metric>max-balance-error</metric><metric>total-demand</metric><metric>total-generated</metric></metrics><constants><enumeratedValueSet variable="solar-share"><value value="0"></value><value value="100"></value></enumeratedValueSet><enumeratedValueSet variable="weather"><value value="&quot;Clear&quot;"></value><value value="&quot;Cloudy&quot;"></value></enumeratedValueSet><enumeratedValueSet variable="trading?"><value value="true"></value><value value="false"></value></enumeratedValueSet></constants></experiment><experiment name="compareButton" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1"><setup>compare-48-hours</setup><go>stop</go><metrics><metric>comparison-ready?</metric><metric>without-grid</metric><metric>with-grid</metric><metric>avoided-grid</metric><metric>reduction-percent</metric><metric>max-balance-error</metric></metrics></experiment><experiment name="exportView" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="1"><setup>setup repeat 7 [ go ] export-view "../results/synthetic-view.png"</setup><go>stop</go><metrics><metric>ticks</metric><metric>hourly-peer</metric></metrics></experiment></experiments><previewCommands>setup repeat 8 [ go ]</previewCommands>
+</model>
