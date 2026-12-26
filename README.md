@@ -56,6 +56,4 @@ To export a synthetic view, create a local `results` directory next to `model` a
 ## Contributors
 
 - Osam Sami
-- Haris Khan
-
 Agent-Based Modelling semester project, COMSATS University Islamabad, Wah Campus.
