@@ -1,0 +1,16 @@
+# Local meter data and NetLogo exports
+*.csv
+*.xlsx
+*.xls
+*.zip
+*.gz
+*.parquet
+.env*
+data/*
+!data/SOURCE.md
+results/
+__pycache__/
+*.pyc
+*.nlogox~
+*.nlogo~
+*.bak
